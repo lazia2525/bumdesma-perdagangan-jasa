@@ -3,9 +3,21 @@ const Transaction = require('../models/transaction');
 const Product = require('../models/product');
 const snap = require('../utils/midtrans');
 
+// ================================================================
+// KONSTANTA
+// ================================================================
 const ORDER_STATUSES = Transaction.ORDER_STATUSES;
+const PAYMENT_STATUSES = ['pending', 'settlement', 'cancel', 'expire', 'failure'];
+
 // Masa berlaku default pembayaran Snap = 24 jam; beri jeda 1 jam sebelum dianggap kedaluwarsa
 const STALE_PENDING_MS = 25 * 60 * 60 * 1000;
+
+const WIB_OFFSET_MS = 7 * 60 * 60 * 1000; // WIB = UTC+7
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+// ================================================================
+// HELPER: PEMBAYARAN MIDTRANS
+// ================================================================
 
 // Terjemahkan status Midtrans -> paymentStatus internal
 const mapPaymentStatus = (transactionStatus, fraudStatus) => {
@@ -28,7 +40,10 @@ const mapPaymentStatus = (transactionStatus, fraudStatus) => {
   }
 };
 
-// ---------------------------------------------------------------- STOK
+// ================================================================
+// HELPER: STOK
+// ================================================================
+
 // Kembalikan stok item yang sebelumnya dikunci
 const releaseItems = async (items) => {
   for (const it of items) {
@@ -77,6 +92,7 @@ const applyPaymentUpdate = async (transaction, statusResponse) => {
 
   transaction.paymentStatus = next;
   if (next === 'settlement' && !transaction.paidAt) transaction.paidAt = new Date();
+
   const failed = ['cancel', 'expire', 'failure'].includes(next);
   // Pembayaran gagal/kedaluwarsa pada pesanan yang belum diproses -> otomatis dibatalkan
   if (failed && transaction.orderStatus === 'baru') {
@@ -87,11 +103,137 @@ const applyPaymentUpdate = async (transaction, statusResponse) => {
   return transaction;
 };
 
+// ================================================================
+// HELPER: FILTER DAFTAR TRANSAKSI (dipakai daftar + ekspor CSV)
+// ================================================================
+
+// Error validasi input -> dibalas 400
+const badRequest = (message) => {
+  const err = new Error(message);
+  err.status = 400;
+  return err;
+};
+
+// Balas error: 400 untuk kesalahan input, 500 untuk sisanya
+const sendError = (res, error, logLabel) => {
+  if (error.status === 400) {
+    return res.status(400).json({ success: false, message: error.message });
+  }
+  console.error(logLabel, error);
+  return res.status(500).json({ success: false, message: error.message });
+};
+
+// Apakah `date` jatuh pada tanggal `value` (yyyy-mm-dd) menurut WIB?
+// Dipakai untuk menolak tanggal yang tidak ada, misalnya 2026-02-31.
+const isSameWibDay = (date, value) =>
+  new Date(date.getTime() + WIB_OFFSET_MS).toISOString().slice(0, 10) === value;
+
+// Ubah "yyyy-mm-dd" menjadi Date (WIB). endOfDay=true -> 23:59:59.999
+const parseDateParam = (value, name, endOfDay = false) => {
+  if (!DATE_RE.test(value)) {
+    throw badRequest(`Format "${name}" harus yyyy-mm-dd`);
+  }
+  const time = endOfDay ? '23:59:59.999' : '00:00:00.000';
+  const date = new Date(`${value}T${time}+07:00`);
+  if (isNaN(date.getTime()) || !isSameWibDay(date, value)) {
+    throw badRequest(`Tanggal "${name}" tidak valid`);
+  }
+  return date;
+};
+
+// Susun query Mongoose dari hak akses + query string:
+//   ?orderStatus=&paymentStatus=&dari=yyyy-mm-dd&sampai=yyyy-mm-dd
+const buildTransactionQuery = (req) => {
+  const { orderStatus, paymentStatus, dari, sampai } = req.query;
+  const query = {};
+
+  // Admin melihat semua pesanan, customer hanya miliknya
+  if (req.user.role !== 'admin') query.user = req.user._id;
+
+  // Filter field: status pesanan
+  if (orderStatus) {
+    if (!ORDER_STATUSES.includes(orderStatus)) {
+      throw badRequest(`orderStatus tidak valid. Pilihan: ${ORDER_STATUSES.join(', ')}`);
+    }
+    query.orderStatus = orderStatus;
+  }
+
+  // Filter status pembayaran (dipertahankan agar frontend lama tetap jalan)
+  if (paymentStatus) {
+    if (!PAYMENT_STATUSES.includes(paymentStatus)) {
+      throw badRequest(`paymentStatus tidak valid. Pilihan: ${PAYMENT_STATUSES.join(', ')}`);
+    }
+    query.paymentStatus = paymentStatus;
+  }
+
+  // Filter rentang tanggal (berdasarkan createdAt)
+  if (dari || sampai) {
+    const from = dari ? parseDateParam(dari, 'dari') : null;
+    const to = sampai ? parseDateParam(sampai, 'sampai', true) : null;
+    if (from && to && from > to) {
+      throw badRequest('Tanggal "dari" tidak boleh lebih besar dari "sampai"');
+    }
+    query.createdAt = {};
+    if (from) query.createdAt.$gte = from;
+    if (to) query.createdAt.$lte = to;
+  }
+
+  return query;
+};
+
+// ================================================================
+// HELPER: CSV
+// ================================================================
+
+// Bungkus sel dengan tanda kutip; lindungi dari injeksi formula Excel (=, +, -, @)
+const csvCell = (value) => {
+  let text = value === undefined || value === null ? '' : String(value);
+  if (/^[=+\-@]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+};
+
+// Format tanggal ke "yyyy-mm-dd hh:mm" waktu WIB
+const formatWib = (date) =>
+  new Date(new Date(date).getTime() + WIB_OFFSET_MS)
+    .toISOString()
+    .slice(0, 16)
+    .replace('T', ' ');
+
+const CSV_HEADER = [
+  'Order ID',
+  'Tanggal (WIB)',
+  'Customer',
+  'Email',
+  'Telepon',
+  'Item',
+  'Total (Rp)',
+  'Status Pesanan',
+  'Status Pembayaran',
+  'Alamat Pengiriman'
+];
+
+const toCsvRow = (t) => [
+  t.orderId,
+  formatWib(t.createdAt),
+  t.user?.name || t.user?.full_name,
+  t.user?.email,
+  t.contactPhone || t.user?.phone,
+  (t.items || []).map((i) => `${i.name} x${i.quantity}`).join('; '),
+  t.totalAmount,
+  t.orderStatus,
+  t.paymentStatus,
+  t.shippingAddress
+];
+
+// ================================================================
+// ENDPOINT
+// ================================================================
+
 // 1. Buat transaksi baru + Snap Token Midtrans
 //    Harga & total SELALU dihitung ulang dari database; stok dikunci saat checkout
 exports.createTransaction = async (req, res) => {
   let reservedOk = false;
-  let orderItems = [];
+  const orderItems = [];
   try {
     const { items, shippingAddress, contactPhone, note } = req.body;
 
@@ -262,15 +404,10 @@ exports.syncPaymentStatus = async (req, res) => {
 };
 
 // 4. Daftar transaksi: admin melihat SEMUA pesanan, customer hanya miliknya
+//    Filter: ?orderStatus=&paymentStatus=&dari=yyyy-mm-dd&sampai=yyyy-mm-dd
 exports.getTransactions = async (req, res) => {
   try {
-    const query = {};
-    if (req.user.role !== 'admin') query.user = req.user._id;
-
-    if (req.query.orderStatus && ORDER_STATUSES.includes(req.query.orderStatus)) {
-      query.orderStatus = req.query.orderStatus;
-    }
-    if (req.query.paymentStatus) query.paymentStatus = req.query.paymentStatus;
+    const query = buildTransactionQuery(req);
 
     const transactions = await Transaction.find(query)
       .populate('user', 'name full_name email phone')
@@ -279,12 +416,34 @@ exports.getTransactions = async (req, res) => {
 
     return res.status(200).json({ success: true, data: transactions });
   } catch (error) {
-    console.error('DETAIL ERROR GET TRANSACTIONS:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendError(res, error, 'DETAIL ERROR GET TRANSACTIONS:');
   }
 };
 
-// 5. Admin mengubah status pesanan (baru -> diproses -> dikirim -> selesai, atau dibatalkan)
+// 5. Ekspor CSV dengan filter yang SAMA persis dengan getTransactions
+exports.exportTransactionsCsv = async (req, res) => {
+  try {
+    const query = buildTransactionQuery(req);
+
+    const transactions = await Transaction.find(query)
+      .populate('user', 'name full_name email phone')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const csv = [CSV_HEADER, ...transactions.map(toCsvRow)]
+      .map((row) => row.map(csvCell).join(','))
+      .join('\r\n');
+
+    const stamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="transaksi-${stamp}.csv"`);
+    return res.status(200).send('\uFEFF' + csv); // BOM agar Excel membaca UTF-8
+  } catch (error) {
+    return sendError(res, error, 'DETAIL ERROR EXPORT CSV:');
+  }
+};
+
+// 6. Admin mengubah status pesanan (baru -> diproses -> dikirim -> selesai, atau dibatalkan)
 exports.updateOrderStatus = async (req, res) => {
   try {
     const { orderStatus } = req.body;
@@ -336,7 +495,7 @@ exports.updateOrderStatus = async (req, res) => {
   }
 };
 
-// 6. Sapu pesanan "menunggu bayar" yang sudah melewati masa berlaku pembayaran,
+// 7. Sapu pesanan "menunggu bayar" yang sudah melewati masa berlaku pembayaran,
 //    agar stok yang dikunci tidak tertahan selamanya. Dijalankan berkala oleh server.js.
 exports.expireStalePending = async () => {
   const cutoff = new Date(Date.now() - STALE_PENDING_MS);

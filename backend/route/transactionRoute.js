@@ -16,4 +16,7 @@ router.get('/', protect, ctrl.getTransactions);
 // Admin: ubah status pesanan
 router.patch('/:id/status', protect, adminOnly, ctrl.updateOrderStatus);
 
+router.get('/export/csv', protect, ctrl.exportTransactionsCsv);
+router.get('/', protect, ctrl.getTransactions);
+
 module.exports = router;
